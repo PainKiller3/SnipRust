@@ -1,0 +1,151 @@
+# SnipRust
+
+A fast, native Windows snipping and screen recording app built in Rust — a lightweight alternative to Windows 11 Snipping Tool with a custom dark interface.
+
+SnipRust captures screenshots and video directly from your desktop with no browser, runtime, or installer required: it ships as a single `sniprust.exe`.
+
+## Features
+
+### Capture
+- **Rectangle** — drag to select a region.
+- **Freeform** — lasso any shape; pixels outside the outline are made transparent.
+- **Window** — hover to highlight a window, click to capture it.
+- **Full screen** — captures every display at once (stitched across monitors).
+- **Delay timer** — 0, 3, 5, or 10 seconds, with an on-screen countdown you can cancel.
+- **After capture** — copy to clipboard, open in the annotation editor, and/or auto-save to PNG (configurable).
+
+### Region video recording
+- Record any screen region to **MP4 (H.264 + AAC)**.
+- Mixes **microphone** and **system audio** (WASAPI loopback) into a single track.
+- Selectable frame rate: 24, 30, or 60 fps.
+- Transparent recording HUD: dimmed area outside the region, red frame with corner brackets, live timer, microphone/speaker level indicators.
+- Controls: **Pause / Resume**, **Stop** (saves the video), and **Cancel** (discards and deletes the partial file).
+- An auto-hiding toast confirms when recording starts.
+
+### Annotation editor
+- Tools: **Pen**, **Highlighter**, **Eraser**, **Crop** (non-destructive), **Text**, and **Shapes** (arrow, rectangle, ellipse, line).
+- Color palette (6 colors) and 3 stroke sizes.
+- Snapshot-based **Undo / Redo**, zoom in/out/reset.
+- **Copy** to clipboard or **Save** as PNG. Rendering for preview, clipboard, and export uses the same `tiny-skia` pipeline, so the export matches what you see.
+
+### Desktop integration
+- **System tray** icon with a menu for every capture mode, opening the snips folder, and quitting.
+- **Global hotkeys:**
+  - `Win + Shift + S` — snip
+  - `Ctrl + Alt + S` — snip
+  - `Ctrl + Alt + R` — record
+- **Recent snips gallery** on the home screen with thumbnails, dimensions, duration, and quick Edit / Copy / Open / Reveal actions, filterable by Screenshots or Recordings.
+
+## Requirements
+
+- Windows 10 or Windows 11 (x64).
+- A stable Rust toolchain (built and tested with Rust 1.100).
+- Windows Media Foundation H.264/AAC encoders (included with Windows) for video recording.
+
+## Build
+
+```powershell
+cargo build --release
+```
+
+The executable is written to `target\release\sniprust.exe`.
+
+For development:
+
+```powershell
+cargo run
+```
+
+The release profile uses thin LTO, symbol stripping, and `panic = "abort"` for a small binary.
+
+## Usage
+
+Launch `sniprust.exe` to open the home screen. Pick a capture card, or use a tray-menu entry or global hotkey from anywhere.
+
+### Overlay controls
+
+| Mode | Action |
+| --- | --- |
+| Rectangle | Drag to select. `Enter` copies the selection, `Shift+Enter` saves it, drag the handles or move the selection to adjust. Double-click inside to copy. Right-click or `Esc` cancels. |
+| Freeform | Draw around the area; release to finish. `Enter` copies, `Shift+Enter` saves. Right-click or `Esc` cancels. |
+| Window | Move the pointer to highlight a window, click (or `Enter`) to capture it. `Esc` or right-click cancels. |
+| Recording | Drag to choose the region; release to start recording. `Esc` cancels. |
+
+### Editor shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `P` / `H` / `E` / `C` / `T` / `R` | Pen / Highlighter / Eraser / Crop / Text / Shapes |
+| `Ctrl + Z` | Undo |
+| `Ctrl + Y` or `Ctrl + Shift + Z` | Redo |
+| `Ctrl + C` | Copy to clipboard |
+| `Ctrl + S` | Save PNG |
+| `Enter` | Commit text annotation |
+| `Esc` | Cancel text annotation (while typing) |
+| `Space` (hold) | Pan the zoomed canvas |
+
+### Where files go
+
+| What | Location |
+| --- | --- |
+| Saved snips | `%USERPROFILE%\Pictures\SnipRust\Snip_<date>_<time>.png` |
+| Recordings | `%USERPROFILE%\Videos\SnipRust\Recording_<date>_<time>.mp4` |
+| Settings | `%APPDATA%\SnipRust\settings.ini` |
+| Thumbnails & recording index | `%APPDATA%\SnipRust\thumbs\`, `%APPDATA%\SnipRust\recordings.ini` |
+
+### Settings
+
+`settings.ini` is updated whenever you change an option in the app:
+
+| Key | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `delay` | 0, 3, 5, 10 | 3 | Capture countdown in seconds |
+| `mic` | 0, 1 | 1 | Record microphone audio |
+| `system_audio` | 0, 1 | 1 | Record system audio (loopback) |
+| `webcam` | 0, 1 | 0 | Reserved — webcam overlay is not implemented yet |
+| `open_editor` | 0, 1 | 1 | Open captures in the annotation editor |
+| `copy_after` | 0, 1 | 1 | Copy captures to the clipboard |
+| `save_after` | 0, 1 | 0 | Save captures automatically |
+| `last_mode` | rect, free, window, full | rect | Last used capture mode |
+| `fps` | 24, 30, 60 | 30 | Recording frame rate |
+
+## Tech stack
+
+| Area | Crate / API |
+| --- | --- |
+| Windowing & immediate-mode UI | `eframe` / `egui` 0.31 (glow OpenGL backend, multi-viewport) |
+| Screen capture | `xcap` 0.11 |
+| Recording | GDI frame grab → NV12 → Media Foundation Sink Writer (H.264/AAC MP4); WASAPI loopback + microphone via `wasapi` |
+| Annotation rendering & export | `tiny-skia`, `ab_glyph`, `image` |
+| Clipboard | `arboard` |
+| Tray icon & global hotkeys | `tray-icon`, `global-hotkey` |
+| Windows integration | `windows` crate (DWM, GDI, Shell, Media Foundation, HiDPI) |
+
+The UI is custom-painted with egui's painter; there are no web views or external UI assets at runtime. Fonts are Segoe UI / Consolas from the system.
+
+## Project structure
+
+```
+src/
+  main.rs      App controller: phases (countdown, overlay, editor, recording), tray, hotkeys, shutdown
+  platform.rs  Win32 helpers: window styling, positioning, transparency, DWM blur-behind HUD windows
+  home.rs      Home screen: capture cards, options popovers, gallery, toasts
+  overlay.rs   Full-screen capture overlay: region, freeform, and window pickers
+  editor.rs    Annotation editor: tools, canvas, toolbar, palette, zoom
+  export.rs    Annotation model and tiny-skia renderer (preview, clipboard, PNG)
+  recorder.rs  Recording pipeline: GDI capture, WASAPI audio mixing, Media Foundation MP4 writer
+  hud.rs       Recording HUD: region frame, control bar, toast
+  capture.rs   Monitor discovery, cropping, freeform masking, clipboard, full-screen capture
+  gallery.rs   Snip/recording scanning, thumbnails, metadata, recordings index
+  config.rs    Settings and path management
+  theme.rs     Colors, fonts, spacing, background texture
+  widgets.rs   Reusable painted widgets (titlebar, gradients, glows, keyboard chips)
+  icons.rs     Vector icon painter
+  icon_data.rs Icon path data
+```
+
+## Known limitations
+
+- Webcam overlay is a placeholder toggle; it shows a notice and stays off.
+- Video recording captures the monitor under the pointer at the moment recording starts.
+- Global hotkeys that are already claimed by another application are reported in the shortcut tooltip on the home screen.

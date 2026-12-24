@@ -1,0 +1,9 @@
+# Build artifacts
+/target/
+
+# Design mockups (kept locally, not part of the repository)
+/mockups/
+
+# Local logs and temporary files
+*.log
+*.tmp
