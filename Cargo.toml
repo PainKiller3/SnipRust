@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "SnipRust - a fast, native Windows 11 Snipping Tool alternative: screenshots, annotation and screen recording."
 
+[build-dependencies]
+winresource = "0.1"
+
 [dependencies]
 eframe = "0.31"
 image = "0.25"

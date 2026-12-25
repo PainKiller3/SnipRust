@@ -493,3 +493,51 @@ pub fn logo_rgba(size: u32) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod icon_export {
+    use super::logo_rgba;
+
+    /// Regenerates `assets/sniprust.ico` from the procedurally drawn app logo.
+    /// Used for the executable icon (build.rs), shortcuts and the installer.
+    ///
+    /// Run with: `cargo test dump_logo_ico -- --ignored --nocapture`
+    #[test]
+    #[ignore = "regenerates assets/sniprust.ico"]
+    fn dump_logo_ico() {
+        const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
+        let mut pngs: Vec<(u32, Vec<u8>)> = Vec::new();
+        for s in SIZES {
+            let img = image::RgbaImage::from_raw(s, s, logo_rgba(s)).expect("icon buffer size");
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .expect("PNG encode");
+            pngs.push((s, buf.into_inner()));
+        }
+        // ICO container with PNG-compressed entries (supported since Vista).
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // type: icon
+        out.extend_from_slice(&(pngs.len() as u16).to_le_bytes());
+        let mut offset = 6 + 16 * pngs.len() as u32;
+        for (s, data) in &pngs {
+            let dim = if *s >= 256 { 0u8 } else { *s as u8 };
+            out.extend_from_slice(&[dim, dim, 0, 0]);
+            out.extend_from_slice(&1u16.to_le_bytes()); // colour planes
+            out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            offset += data.len() as u32;
+        }
+        for (_, data) in &pngs {
+            out.extend_from_slice(data);
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("sniprust.ico");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &out).unwrap();
+        eprintln!("wrote {} ({} bytes)", path.display(), out.len());
+    }
+}

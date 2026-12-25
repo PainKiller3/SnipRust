@@ -2,7 +2,7 @@
 
 A fast, native Windows snipping and screen recording app built in Rust — a lightweight alternative to Windows 11 Snipping Tool with a custom dark interface.
 
-SnipRust captures screenshots and video directly from your desktop with no browser, runtime, or installer required: it ships as a single `sniprust.exe`.
+SnipRust captures screenshots and video directly from your desktop with no browser or runtime required. It runs as a single `sniprust.exe`, and an optional installer adds Start Menu shortcuts, an uninstaller, and per-user or all-users installation.
 
 ## Features
 
@@ -57,6 +57,26 @@ cargo run
 ```
 
 The release profile uses thin LTO, symbol stripping, and `panic = "abort"` for a small binary.
+
+`build.rs` embeds `assets/sniprust.ico` and version metadata into the executable. MSVC toolchains use `rc.exe` through the `winresource` crate; GNU toolchains use `windres` and a C preprocessor (`cpp` or `gcc` on `PATH`, or set `SNIPRUST_CPP` to the preprocessor executable). If resource embedding is unavailable the build still succeeds with a warning.
+
+## Installer
+
+The Inno Setup script at `installer\SnipRust.iss` packages the release build into `dist\SnipRust-Setup-0.1.0.exe`:
+
+```powershell
+cargo build --release
+ISCC.exe installer\SnipRust.iss
+```
+
+`ISCC.exe` comes with [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3+ / 7.x (for a per-user install on Windows: `%LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.exe`).
+
+The installer:
+
+- Installs per-user by default (`%LOCALAPPDATA%\Programs\SnipRust`, no admin prompt) and lets administrators choose an all-users install.
+- Creates a Start Menu shortcut, plus optional Desktop and "Start when I sign in" shortcuts (both off by default).
+- Registers an uninstaller in **Settings > Apps** and closes a running SnipRust before replacing or removing files.
+- Copies `README.md` alongside the executable. Your settings, saved snips, and recordings are left untouched on uninstall.
 
 ## Usage
 
@@ -126,6 +146,9 @@ The UI is custom-painted with egui's painter; there are no web views or external
 ## Project structure
 
 ```
+build.rs       Windows resource script: embeds the app icon and version metadata
+assets/        Application icon (generated from the procedural in-app logo)
+installer/     Inno Setup script for the Windows installer
 src/
   main.rs      App controller: phases (countdown, overlay, editor, recording), tray, hotkeys, shutdown
   platform.rs  Win32 helpers: window styling, positioning, transparency, DWM blur-behind HUD windows

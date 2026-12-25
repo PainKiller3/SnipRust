@@ -1,5 +1,6 @@
 # Build artifacts
 /target/
+/dist/
 
 # Design mockups (kept locally, not part of the repository)
 /mockups/
