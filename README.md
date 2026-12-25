@@ -26,6 +26,7 @@ SnipRust captures screenshots and video directly from your desktop with no brows
 - Tools: **Pen**, **Highlighter**, **Eraser**, **Crop** (non-destructive), **Text**, and **Shapes** (arrow, rectangle, ellipse, line).
 - Color palette (6 colors) and 3 stroke sizes.
 - Snapshot-based **Undo / Redo**, zoom in/out/reset.
+- **OCR text extraction** — click **OCR** (or press `Ctrl + Shift + O`) to read the text in the current snip (crop and annotations included) with the offline Windows OCR engine. The result appears in an editable, selectable panel with **Copy** / `Ctrl + C`; no network service or bundled model is needed.
 - **Copy** to clipboard or **Save** as PNG. Rendering for preview, clipboard, and export uses the same `tiny-skia` pipeline, so the export matches what you see.
 
 ### Desktop integration
@@ -41,6 +42,7 @@ SnipRust captures screenshots and video directly from your desktop with no brows
 - Windows 10 or Windows 11 (x64).
 - A stable Rust toolchain (built and tested with Rust 1.100).
 - Windows Media Foundation H.264/AAC encoders (included with Windows) for video recording.
+- OCR uses Windows' built-in OCR engine, so it relies on the OCR language packs installed in Windows (normally present for your display language).
 
 ## Build
 
@@ -98,11 +100,14 @@ Launch `sniprust.exe` to open the home screen. Pick a capture card, or use a tra
 | `P` / `H` / `E` / `C` / `T` / `R` | Pen / Highlighter / Eraser / Crop / Text / Shapes |
 | `Ctrl + Z` | Undo |
 | `Ctrl + Y` or `Ctrl + Shift + Z` | Redo |
-| `Ctrl + C` | Copy to clipboard |
+| `Ctrl + C` | Copy the snip to clipboard |
 | `Ctrl + S` | Save PNG |
+| `Ctrl + Shift + O` | Extract text with OCR |
 | `Enter` | Commit text annotation |
 | `Esc` | Cancel text annotation (while typing) |
 | `Space` (hold) | Pan the zoomed canvas |
+
+While the **Extracted text** OCR panel is open: click the text to select/edit it, `Ctrl + C` or **Copy text** copies all of the text, and `Esc`, the **X**, **Close**, or a click outside closes the panel.
 
 ### Where files go
 
@@ -138,8 +143,9 @@ Launch `sniprust.exe` to open the home screen. Pick a capture card, or use a tra
 | Recording | GDI frame grab → NV12 → Media Foundation Sink Writer (H.264/AAC MP4); WASAPI loopback + microphone via `wasapi` |
 | Annotation rendering & export | `tiny-skia`, `ab_glyph`, `image` |
 | Clipboard | `arboard` |
+| OCR | Offline Windows OCR (`Windows.Media.Ocr` via the `windows` crate) |
 | Tray icon & global hotkeys | `tray-icon`, `global-hotkey` |
-| Windows integration | `windows` crate (DWM, GDI, Shell, Media Foundation, HiDPI) |
+| Windows integration | `windows` crate (DWM, GDI, Shell, Media Foundation, WinRT OCR, HiDPI) |
 
 The UI is custom-painted with egui's painter; there are no web views or external UI assets at runtime. Fonts are Segoe UI / Consolas from the system.
 
@@ -154,7 +160,8 @@ src/
   platform.rs  Win32 helpers: window styling, positioning, transparency, DWM blur-behind HUD windows
   home.rs      Home screen: capture cards, options popovers, gallery, toasts
   overlay.rs   Full-screen capture overlay: region, freeform, and window pickers
-  editor.rs    Annotation editor: tools, canvas, toolbar, palette, zoom
+  editor.rs    Annotation editor: tools, canvas, toolbar, palette, zoom, OCR panel
+  ocr.rs       Offline OCR via Windows.Media.Ocr (image prep, recognition, text copy)
   export.rs    Annotation model and tiny-skia renderer (preview, clipboard, PNG)
   recorder.rs  Recording pipeline: GDI capture, WASAPI audio mixing, Media Foundation MP4 writer
   hud.rs       Recording HUD: region frame, control bar, toast
@@ -171,4 +178,5 @@ src/
 
 - Webcam overlay is a placeholder toggle; it shows a notice and stays off.
 - Video recording captures the monitor under the pointer at the moment recording starts.
+- OCR relies on the Windows OCR language packs; if none are installed the OCR panel shows a message instead of text.
 - Global hotkeys that are already claimed by another application are reported in the shortcut tooltip on the home screen.

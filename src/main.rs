@@ -13,6 +13,7 @@ mod home;
 mod hud;
 mod icon_data;
 mod icons;
+mod ocr;
 mod overlay;
 mod platform;
 mod recorder;

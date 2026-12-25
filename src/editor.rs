@@ -3,10 +3,12 @@
 
 use crate::capture;
 use crate::export::{self, Annot, ShapeKind, ViewRect};
+use crate::ocr;
 use crate::{icons, theme, widgets};
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, Key, Modifiers, Pos2, Rect, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, TextureWrapMode, Vec2, ViewportCommand,
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, Id, Key, Margin, Modifiers, Order, Pos2, Rect,
+    Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, TextureWrapMode, UiBuilder, Vec2,
+    ViewportCommand,
 };
 use image::RgbaImage;
 use std::path::PathBuf;
@@ -96,6 +98,18 @@ struct PendingText {
     text: String,
 }
 
+/// State of the OCR result modal opened from the editor toolbar.
+struct OcrPanel {
+    text: String,
+    error: Option<String>,
+    running: bool,
+    rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    started: Instant,
+    copied_at: Option<Instant>,
+    copy_error: Option<String>,
+    focus_pending: bool,
+}
+
 pub struct EditorState {
     pub id: u64,
     pub base: Arc<RgbaImage>,
@@ -120,6 +134,7 @@ pub struct EditorState {
     snips_dir: PathBuf,
     dotgrid: Option<TextureHandle>,
     toast: Option<(String, Instant)>,
+    ocr: Option<OcrPanel>,
     pub close_requested: bool,
     was_maximized: bool,
     pub saved_once: bool,
@@ -171,6 +186,7 @@ impl EditorState {
             snips_dir,
             dotgrid,
             toast: None,
+            ocr: None,
             close_requested: false,
             was_maximized: false,
         }
@@ -299,6 +315,31 @@ impl EditorState {
         self.zoom = (self.zoom * factor).clamp(0.1, 8.0);
         self.fit_pending = false;
     }
+
+    /// Render the current snip (crop + annotations) and start Windows OCR on
+    /// a worker thread. The result modal polls the channel while it is open.
+    fn start_ocr(&mut self) {
+        if self.ocr.is_some() {
+            return;
+        }
+        self.commit_pending_text();
+        self.drag = None;
+        let img = export::render(&self.base, self.view, &self.annots, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ocr::recognize(&img));
+        });
+        self.ocr = Some(OcrPanel {
+            text: String::new(),
+            error: None,
+            running: true,
+            rx: Some(rx),
+            started: Instant::now(),
+            copied_at: None,
+            copy_error: None,
+            focus_pending: false,
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -306,6 +347,7 @@ enum Btn {
     Tool(Tool),
     Undo,
     Redo,
+    Ocr,
     Copy,
     Save,
     Color(usize),
@@ -376,10 +418,13 @@ fn build_hits(screen: Rect, shapes_tool: bool) -> Vec<Hit> {
     // actions (right)
     let save_w = 26.0 + 16.0 + 7.0 + export::text_width("Save", 12.5, true) + 4.0;
     let copy_w = 26.0 + 16.0 + 7.0 + export::text_width("Copy", 12.5, true) + 4.0;
+    let ocr_w = 26.0 + 16.0 + 7.0 + export::text_width("OCR", 12.5, true) + 4.0;
     let save_rect = Rect::from_min_size(pos2(screen.right() - 22.0 - save_w, tcy - 17.0), vec2(save_w, 34.0));
     let copy_rect = Rect::from_min_size(pos2(save_rect.left() - 8.0 - copy_w, tcy - 17.0), vec2(copy_w, 34.0));
+    let ocr_rect = Rect::from_min_size(pos2(copy_rect.left() - 8.0 - ocr_w, tcy - 17.0), vec2(ocr_w, 34.0));
     hits.push(Hit { btn: Btn::Save, rect: save_rect, visual: save_rect });
     hits.push(Hit { btn: Btn::Copy, rect: copy_rect, visual: copy_rect });
+    hits.push(Hit { btn: Btn::Ocr, rect: ocr_rect, visual: ocr_rect });
 
     // palette
     let pal_w = 315.0;
@@ -445,6 +490,7 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
     if ctx.input(|i| i.viewport().close_requested()) {
         ed.close_requested = true;
     }
+    let modal_open = ed.ocr.is_some();
     let mut events: Vec<(Btn, Rect)> = Vec::new();
 
     egui::CentralPanel::default()
@@ -473,7 +519,7 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
             }
 
             // ----- input snapshot -----
-            let (ptr, pressed, down, released, secondary, raw_scroll, ctrl, shift, space_down, middle_down) = ctx.input(|i| {
+            let (mut ptr, mut pressed, mut down, mut released, mut secondary, mut raw_scroll, ctrl, shift, mut space_down, mut middle_down) = ctx.input(|i| {
                 (
                     i.pointer.hover_pos(),
                     i.pointer.primary_pressed(),
@@ -487,14 +533,26 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
                     i.pointer.middle_down(),
                 )
             });
+            // While the OCR modal is open, all canvas/toolbar interaction is suspended.
+            if modal_open {
+                ptr = None;
+                pressed = false;
+                down = false;
+                released = false;
+                secondary = false;
+                raw_scroll = Vec2::ZERO;
+                space_down = false;
+                middle_down = false;
+            }
 
             // ----- keyboard shortcuts -----
-            if ed.pending_text.is_none() {
+            if !modal_open && ed.pending_text.is_none() {
                 let undo = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
                 let redo1 = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z));
                 let redo2 = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y));
                 let copy = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::C));
                 let save = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+                let ocr_keys = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O));
                 if undo {
                     events.push((Btn::Undo, Rect::ZERO));
                 }
@@ -506,6 +564,9 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
                 }
                 if save {
                     events.push((Btn::Save, Rect::ZERO));
+                }
+                if ocr_keys {
+                    events.push((Btn::Ocr, Rect::ZERO));
                 }
                 if !ctrl {
                     // single-key tool shortcuts
@@ -582,6 +643,7 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
                             ed.fit_pending = true;
                         }
                     }
+                    Btn::Ocr => ed.start_ocr(),
                     Btn::Copy => event = Some(ed.copy()),
                     Btn::Save => event = Some(ed.save()),
                     Btn::ZoomIn => ed.zoom_by(1.25),
@@ -660,7 +722,7 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
             let panning = pan_gesture;
 
             // ----- text input for pending annotation -----
-            if ed.pending_text.is_some() {
+            if !modal_open && ed.pending_text.is_some() {
                 let evs = ctx.input(|i| i.events.clone());
                 let mut commit = false;
                 let mut cancel = false;
@@ -934,6 +996,13 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
                         let col = if enabled { if hov { theme::TEXT } else { theme::TEXT2 } } else { theme::TEXT3 };
                         icons::draw_centered(&p, if matches!(h.btn, Btn::Undo) { "undo" } else { "redo" }, r.center(), 19.0, col, None);
                     }
+                    Btn::Ocr => {
+                        let r = h.rect;
+                        let fill = if hov { Color32::from_rgb(0x35, 0x35, 0x3f) } else { theme::SURFACE };
+                        widgets::card(&p, r, 8, fill, theme::border2());
+                        icons::draw_centered(&p, "ocr", pos2(r.left() + 13.0 + 8.0, r.center().y), 16.0, theme::TEXT, None);
+                        p.text(pos2(r.left() + 13.0 + 8.0 + 8.0 + 7.0, r.center().y), Align2::LEFT_CENTER, "OCR", theme::semi(12.5), theme::TEXT);
+                    }
                     Btn::Copy => {
                         let r = h.rect;
                         let fill = if hov { Color32::from_rgb(0x35, 0x35, 0x3f) } else { theme::SURFACE };
@@ -980,6 +1049,7 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
                     Btn::Tool(t) => Some(format!("{}  ·  {}", t.label(), t.shortcut())),
                     Btn::Undo => Some("Undo  ·  Ctrl+Z".to_string()),
                     Btn::Redo => Some("Redo  ·  Ctrl+Y".to_string()),
+                    Btn::Ocr => Some("Extract text with Windows OCR  ·  Ctrl+Shift+O".to_string()),
                     _ => None,
                 };
                 if let Some(tip) = tip {
@@ -1105,5 +1175,507 @@ pub fn ui(ctx: &egui::Context, ed: &mut EditorState) -> Option<EditorEvent> {
             }
         });
 
+    if modal_open && ed.ocr.is_some() {
+        ocr_modal(ctx, ed);
+    }
+
     event
+}
+
+/// Geometry of the OCR modal for a given editor screen rect.
+struct OcrLayout {
+    panel: Rect,
+    body: Rect,
+    x: Rect,
+    copy: Rect,
+    close: Rect,
+    btn_cy: f32,
+}
+
+fn ocr_layout(screen: Rect) -> OcrLayout {
+    let pw = (screen.width() - 120.0).clamp(420.0, 720.0);
+    let ph = (screen.height() - 140.0).clamp(320.0, 480.0);
+    let panel = Rect::from_center_size(screen.center() + vec2(0.0, 4.0), vec2(pw, ph));
+    let pad = 22.0;
+    let x = Rect::from_min_size(pos2(panel.right() - pad - 30.0, panel.top() + 21.0), vec2(30.0, 30.0));
+    let body = Rect::from_min_max(pos2(panel.left() + pad, panel.top() + 84.0), pos2(panel.right() - pad, panel.bottom() - 66.0));
+    let btn_cy = panel.bottom() - 36.0;
+    let copy_tw = export::text_width("Copy text", 12.5, true).max(export::text_width("Copied!", 12.5, true));
+    let copy_w = 14.0 + 15.0 + 7.0 + copy_tw + 16.0;
+    let copy = Rect::from_min_size(pos2(panel.right() - pad - copy_w, btn_cy - 18.0), vec2(copy_w, 36.0));
+    let close_w = export::text_width("Close", 12.5, true) + 30.0;
+    let close = Rect::from_min_size(pos2(copy.left() - 10.0 - close_w, btn_cy - 18.0), vec2(close_w, 36.0));
+    OcrLayout { panel, body, x, copy, close, btn_cy }
+}
+
+/// Painted modal showing the OCR result with selectable text, Copy and Close.
+fn ocr_modal(ctx: &egui::Context, ed: &mut EditorState) {
+    let id = ed.id;
+    let Some(mut panel) = ed.ocr.take() else { return };
+
+    // Poll the OCR worker thread.
+    if panel.running {
+        let mut done = None;
+        if let Some(rx) = &panel.rx {
+            match rx.try_recv() {
+                Ok(res) => done = Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err("OCR stopped unexpectedly. Please try again.".to_string()));
+                }
+            }
+        }
+        if let Some(res) = done {
+            panel.running = false;
+            panel.rx = None;
+            match res {
+                Ok(text) => {
+                    panel.text = text;
+                    panel.focus_pending = true;
+                }
+                Err(e) => panel.error = Some(e),
+            }
+        }
+    }
+
+    let screen = ctx.screen_rect();
+    let dim = theme::black(0.56);
+    let mut close = false;
+    let mut do_copy = false;
+    let copied_fresh = panel.copied_at.map(|t| t.elapsed().as_secs_f32() < 1.6).unwrap_or(false);
+    if copied_fresh {
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
+    // Modal keyboard handling (the editor shortcuts are disabled while it is open).
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        close = true;
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::C))
+        && !panel.running
+        && panel.error.is_none()
+        && !panel.text.is_empty()
+    {
+        do_copy = true;
+    }
+
+    let layout = ocr_layout(screen);
+    let panel_rect = layout.panel;
+    let body = layout.body;
+    let x_rect = layout.x;
+    let copy_rect = layout.copy;
+    let close_rect = layout.close;
+    let btn_cy = layout.btn_cy;
+    let pad = 22.0;
+
+    let text_id = Id::new(("ocr-text", id));
+    if panel.focus_pending && !panel.running && panel.error.is_none() && !panel.text.is_empty() {
+        ctx.memory_mut(|m| m.request_focus(text_id));
+        panel.focus_pending = false;
+    }
+
+    let mut text_changed = false;
+
+    egui::Area::new(Id::new(("ocr-modal", id)))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (full, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let p = ui.painter().clone();
+            p.rect_filled(full, 0, dim);
+
+            // Dialog card
+            widgets::glow(&p, panel_rect, 16, [0, 18], 48, theme::black(0.62));
+            p.rect(
+                panel_rect,
+                CornerRadius::same(14),
+                Color32::from_rgb(0x24, 0x24, 0x2c),
+                Stroke::new(1.0_f32, theme::border2()),
+                StrokeKind::Inside,
+            );
+
+            // Header: badge, title and live subtitle
+            let badge = Rect::from_min_size(pos2(panel_rect.left() + pad, panel_rect.top() + 18.0), vec2(36.0, 36.0));
+            p.rect_filled(badge, CornerRadius::same(10), theme::accent_a(0.14));
+            p.rect_stroke(badge, CornerRadius::same(10), Stroke::new(1.0_f32, theme::accent_a(0.32)), StrokeKind::Inside);
+            icons::draw_centered(&p, "ocr", badge.center(), 20.0, theme::ACCENT, None);
+            let tx0 = badge.right() + 12.0;
+            p.text(pos2(tx0, badge.top() + 10.5), Align2::LEFT_CENTER, "Extracted text", theme::semi(15.5), theme::TEXT);
+            let sub = if panel.running {
+                "Windows OCR · reading the current snip…".to_string()
+            } else if panel.error.is_some() {
+                "Windows OCR · couldn't read text".to_string()
+            } else if panel.text.trim().is_empty() {
+                "Windows OCR · no text found".to_string()
+            } else {
+                let chars = panel.text.chars().count();
+                let words = panel.text.split_whitespace().count();
+                format!(
+                    "Windows OCR · {chars} character{} · {words} word{}",
+                    if chars == 1 { "" } else { "s" },
+                    if words == 1 { "" } else { "s" }
+                )
+            };
+            p.text(pos2(tx0, badge.top() + 27.0), Align2::LEFT_CENTER, sub, theme::regular(11.5), theme::TEXT2);
+
+            // Close X in the header
+            let ptr = ctx.input(|i| i.pointer.hover_pos());
+            let x_hov = ptr.map(|m| x_rect.contains(m)).unwrap_or(false);
+            if x_hov {
+                p.rect_filled(x_rect, CornerRadius::same(8), theme::white(0.08));
+            }
+            icons::draw_centered(&p, "x", x_rect.center(), 13.0, if x_hov { theme::TEXT } else { theme::TEXT2 }, None);
+            let x_resp = ui.interact(x_rect, Id::new(("ocr-close-x", id)), Sense::click());
+            if x_resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if x_resp.clicked() {
+                close = true;
+            }
+
+            // Divider
+            let div_y = panel_rect.top() + 68.0;
+            p.line_segment(
+                [pos2(panel_rect.left() + pad, div_y), pos2(panel_rect.right() - pad, div_y)],
+                Stroke::new(1.0_f32, theme::white(0.07)),
+            );
+
+            // Body box
+            let focused = ctx.memory(|m| m.has_focus(text_id));
+            let has_text = !panel.text.trim().is_empty();
+            let active_text = !panel.running && panel.error.is_none() && has_text;
+            let border_col = if focused && active_text { theme::accent_a(0.45) } else { theme::border() };
+            p.rect(
+                body,
+                CornerRadius::same(10),
+                Color32::from_rgb(0x1a, 0x1a, 0x20),
+                Stroke::new(1.0_f32, border_col),
+                StrokeKind::Inside,
+            );
+
+            if panel.running {
+                let cx = body.center().x;
+                let cy = body.center().y;
+                p.text(pos2(cx, cy - 12.0), Align2::CENTER_CENTER, "Reading text…", theme::regular(13.0), theme::TEXT2);
+                let t = panel.started.elapsed().as_secs_f32();
+                let track_w = 180.0;
+                let bar_w = 54.0;
+                let x0 = cx - track_w * 0.5;
+                let y0 = cy + 14.0;
+                p.rect_filled(Rect::from_min_size(pos2(x0, y0), vec2(track_w, 3.0)), CornerRadius::same(2), theme::white(0.09));
+                let phase = (t * 1.1) % 1.0;
+                let slide = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
+                let x = x0 + (track_w - bar_w) * slide;
+                p.rect_filled(Rect::from_min_size(pos2(x, y0), vec2(bar_w, 3.0)), CornerRadius::same(2), theme::ACCENT);
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            } else if let Some(err) = &panel.error {
+                p.circle_filled(pos2(body.center().x, body.top() + 42.0), 17.0, theme::red_a(0.14));
+                icons::draw_centered(&p, "x", pos2(body.center().x, body.top() + 42.0), 15.0, theme::RED, None);
+                p.text(pos2(body.center().x, body.top() + 77.0), Align2::CENTER_CENTER, "Couldn't extract text", theme::semi(14.0), theme::TEXT);
+                let wrap = (body.width() - 64.0).max(120.0);
+                let g = p.layout(err.clone(), theme::regular(12.5), theme::TEXT2, wrap);
+                let gw = g.size().x;
+                p.galley(pos2(body.center().x - gw * 0.5, body.top() + 95.0), g, theme::TEXT2);
+            } else if !has_text {
+                p.text(pos2(body.center().x, body.center().y - 10.0), Align2::CENTER_CENTER, "No text found", theme::semi(14.0), theme::TEXT2);
+                p.text(
+                    pos2(body.center().x, body.center().y + 12.0),
+                    Align2::CENTER_CENTER,
+                    "Try a sharper crop or larger, clearly visible text.",
+                    theme::regular(11.5),
+                    theme::TEXT3,
+                );
+            } else {
+                let rows = ((body.height() - 20.0) / 19.0).floor().max(4.0) as usize;
+                ui.scope_builder(UiBuilder::new().max_rect(body.shrink(1.0)), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("ocr-scroll", id))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let resp = ui.add(
+                                TextEdit::multiline(&mut panel.text)
+                                    .id(text_id)
+                                    .frame(false)
+                                    .font(theme::regular(13.5))
+                                    .text_color(theme::TEXT)
+                                    .margin(Margin::symmetric(12, 10))
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(rows),
+                            );
+                            if resp.changed() {
+                                text_changed = true;
+                            }
+                        });
+                });
+            }
+
+            // Footer buttons
+            let can_copy = !panel.running && panel.error.is_none() && has_text;
+            let copy_label = if copied_fresh { "Copied!" } else { "Copy text" };
+            let copy_hov = can_copy && ptr.map(|m| copy_rect.contains(m)).unwrap_or(false);
+            if can_copy {
+                if !copied_fresh {
+                    widgets::glow(&p, copy_rect, 8, [0, 6], 16, theme::accent_a(if copy_hov { 0.5 } else { 0.3 }));
+                }
+                let fill = if copied_fresh {
+                    Color32::from_rgb(0x33, 0xb8, 0x78)
+                } else if copy_hov {
+                    Color32::from_rgb(0x5c, 0xc9, 0xff)
+                } else {
+                    Color32::from_rgb(0x4a, 0xb9, 0xf8)
+                };
+                p.rect(copy_rect, CornerRadius::same(8), fill, Stroke::new(1.0_f32, theme::white(0.28)), StrokeKind::Inside);
+                let ink = Color32::from_rgb(0x04, 0x23, 0x30);
+                icons::draw_centered(
+                    &p,
+                    if copied_fresh { "check" } else { "copy" },
+                    pos2(copy_rect.left() + 14.0 + 7.5, copy_rect.center().y),
+                    15.0,
+                    ink,
+                    None,
+                );
+                p.text(
+                    pos2(copy_rect.left() + 14.0 + 15.0 + 7.0, copy_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    copy_label,
+                    theme::semi(12.5),
+                    ink,
+                );
+            } else {
+                p.rect(copy_rect, CornerRadius::same(8), theme::SURFACE, Stroke::new(1.0_f32, theme::border()), StrokeKind::Inside);
+                icons::draw_centered(&p, "copy", pos2(copy_rect.left() + 14.0 + 7.5, copy_rect.center().y), 15.0, theme::TEXT3, None);
+                p.text(
+                    pos2(copy_rect.left() + 14.0 + 15.0 + 7.0, copy_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    copy_label,
+                    theme::semi(12.5),
+                    theme::TEXT3,
+                );
+            }
+            let copy_resp = ui.interact(copy_rect, Id::new(("ocr-copy", id)), Sense::click());
+            if can_copy {
+                if copy_resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if copy_resp.clicked() {
+                    do_copy = true;
+                }
+            }
+
+            let close_hov = ptr.map(|m| close_rect.contains(m)).unwrap_or(false);
+            let close_fill = if close_hov { Color32::from_rgb(0x3b, 0x3b, 0x46) } else { theme::SURFACE };
+            p.rect(close_rect, CornerRadius::same(8), close_fill, Stroke::new(1.0_f32, theme::border2()), StrokeKind::Inside);
+            p.text(close_rect.center(), Align2::CENTER_CENTER, "Close", theme::semi(12.5), theme::TEXT);
+            let close_resp = ui.interact(close_rect, Id::new(("ocr-close", id)), Sense::click());
+            if close_resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if close_resp.clicked() {
+                close = true;
+            }
+
+            // Footer hint (or copy error) on the left
+            if let Some(err) = &panel.copy_error {
+                let max_w = (close_rect.left() - panel_rect.left() - pad - 12.0).max(60.0);
+                let t = widgets::truncate(&p, err, theme::regular(11.0), max_w);
+                p.text(pos2(panel_rect.left() + pad, btn_cy), Align2::LEFT_CENTER, t, theme::regular(11.0), theme::RED);
+            } else {
+                let hint = if can_copy { "Esc  Close   ·   Ctrl+C  Copy all" } else { "Esc  Close" };
+                p.text(pos2(panel_rect.left() + pad, btn_cy), Align2::LEFT_CENTER, hint, theme::regular(11.0), theme::TEXT3);
+            }
+
+            // Clicking the dimmed backdrop closes the modal.
+            let pressed_outside = ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.hover_pos().map(|m| !panel_rect.contains(m)).unwrap_or(false)
+            });
+            if pressed_outside {
+                close = true;
+            }
+        });
+
+    if do_copy {
+        match ocr::copy_text_to_clipboard(&panel.text) {
+            Ok(()) => {
+                panel.copied_at = Some(Instant::now());
+                panel.copy_error = None;
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                panel.copy_error = Some(e);
+                panel.copied_at = None;
+            }
+        }
+    }
+    if text_changed {
+        panel.copied_at = None;
+        panel.copy_error = None;
+        ctx.request_repaint();
+    }
+    if !close {
+        ed.ocr = Some(panel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Context, Event as EguiEvent, PointerButton, RawInput};
+
+    const W: f32 = 1240.0;
+    const H: f32 = 780.0;
+    static CLIP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clip_read() -> Option<String> {
+        for _ in 0..80 {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                match cb.get_text() {
+                    Ok(t) => return Some(t),
+                    Err(arboard::Error::ClipboardOccupied) => {}
+                    Err(_) => return None,
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(W, H))
+    }
+
+    fn frame(ctx: &Context, ed: &mut EditorState, events: Vec<EguiEvent>) -> Option<EditorEvent> {
+        let raw = RawInput {
+            screen_rect: Some(screen()),
+            events,
+            ..Default::default()
+        };
+        let mut out = None;
+        let _ = ctx.run(raw, |ctx| {
+            out = super::ui(ctx, ed);
+        });
+        out
+    }
+
+    fn click(ctx: &Context, ed: &mut EditorState, pos: Pos2) {
+        let _ = frame(ctx, ed, vec![EguiEvent::PointerMoved(pos)]);
+        let _ = frame(
+            ctx,
+            ed,
+            vec![EguiEvent::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+        );
+        let _ = frame(
+            ctx,
+            ed,
+            vec![EguiEvent::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        );
+        let _ = frame(ctx, ed, vec![]);
+    }
+
+    fn key(ctx: &Context, ed: &mut EditorState, key: Key, modifiers: Modifiers) {
+        let _ = frame(
+            ctx,
+            ed,
+            vec![EguiEvent::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+        );
+    }
+
+    fn editor_with_text(text: &str) -> (Context, EditorState) {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        theme::setup_style(&ctx);
+        let base = Arc::new(RgbaImage::from_pixel(760, 260, image::Rgba([255, 255, 255, 255])));
+        let mut ed = EditorState::new(&ctx, 1, base, None, "ocr-test".into(), std::env::temp_dir());
+        ed.annots.push(Annot::Text { pos: (30.0, 60.0), text: text.into(), color: [0, 0, 0, 255], size: 56.0 });
+        ed.dirty = true;
+        (ctx, ed)
+    }
+
+    fn wait_ocr(ctx: &Context, ed: &mut EditorState) -> String {
+        for _ in 0..400 {
+            let _ = frame(ctx, ed, vec![]);
+            if let Some(p) = &ed.ocr {
+                if !p.running {
+                    assert!(p.error.is_none(), "OCR returned an error: {:?}", p.error);
+                    return p.text.clone();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("OCR did not finish in time");
+    }
+
+    #[test]
+    fn ocr_button_extracts_composed_text_and_modal_copies_and_closes() {
+        let _guard = CLIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ctx, mut ed) = editor_with_text("Hello SnipRust OCR");
+        let ocr_pos = build_hits(screen(), false).into_iter().find(|h| h.btn == Btn::Ocr).expect("OCR button").rect.center();
+        click(&ctx, &mut ed, ocr_pos);
+        assert!(ed.ocr.is_some(), "OCR modal should open when the toolbar button is clicked");
+
+        let text = wait_ocr(&ctx, &mut ed);
+        assert!(text.contains("Hello"), "OCR result missed 'Hello': {text:?}");
+        assert!(text.contains("SnipRust"), "OCR result missed 'SnipRust': {text:?}");
+        assert!(text.contains("OCR"), "OCR result missed 'OCR': {text:?}");
+
+        // Ctrl+C copies the extracted text while the modal is open.
+        key(&ctx, &mut ed, Key::C, Modifiers::COMMAND);
+        let p = ed.ocr.as_ref().expect("modal still open");
+        assert!(p.copied_at.is_some() || p.copy_error.is_some(), "Ctrl+C should trigger text copy");
+        if p.copy_error.is_none() {
+            assert_eq!(clip_read().as_deref(), Some(text.as_str()));
+        }
+
+        // Esc closes the modal.
+        key(&ctx, &mut ed, Key::Escape, Modifiers::NONE);
+        assert!(ed.ocr.is_none(), "Escape should close the OCR modal");
+    }
+
+    #[test]
+    fn ocr_modal_copy_button_and_backdrop_close() {
+        let _guard = CLIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ctx, mut ed) = editor_with_text("Copy me 42");
+        key(&ctx, &mut ed, Key::O, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(ed.ocr.is_some(), "Ctrl+Shift+O should open the OCR modal");
+        let text = wait_ocr(&ctx, &mut ed);
+        assert!(text.contains("Copy") && text.contains("42"), "unexpected OCR text: {text:?}");
+
+        if let Some(p) = &mut ed.ocr {
+            p.copied_at = None;
+            p.copy_error = None;
+        }
+        let layout = ocr_layout(screen());
+        click(&ctx, &mut ed, layout.copy.center());
+        let p = ed.ocr.as_ref().expect("modal still open");
+        assert!(p.copied_at.is_some() || p.copy_error.is_some(), "Copy button should trigger text copy");
+        if p.copy_error.is_none() {
+            assert_eq!(clip_read().as_deref(), Some(text.as_str()));
+        }
+        assert!(ed.ocr.is_some(), "Copy should not close the modal");
+
+        // Clicking inside the dialog keeps it open; clicking the backdrop closes it.
+        click(&ctx, &mut ed, layout.body.center());
+        assert!(ed.ocr.is_some());
+        click(&ctx, &mut ed, Pos2::new(12.0, 12.0));
+        assert!(ed.ocr.is_none(), "backdrop click should close the OCR modal");
+    }
+
+    #[test]
+    fn ocr_empty_result_shows_empty_state_and_closes_with_x() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        theme::setup_style(&ctx);
+        let base = Arc::new(RgbaImage::from_pixel(400, 160, image::Rgba([255, 255, 255, 255])));
+        let mut ed = EditorState::new(&ctx, 2, base, None, "blank".into(), std::env::temp_dir());
+        key(&ctx, &mut ed, Key::O, Modifiers::COMMAND | Modifiers::SHIFT);
+        let text = wait_ocr(&ctx, &mut ed);
+        assert!(text.trim().is_empty(), "blank image should have no text: {text:?}");
+        assert!(ed.ocr.as_ref().unwrap().error.is_none());
+
+        // The X button in the header closes the modal.
+        click(&ctx, &mut ed, ocr_layout(screen()).x.center());
+        assert!(ed.ocr.is_none(), "X button should close the OCR modal");
+    }
 }
