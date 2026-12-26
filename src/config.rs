@@ -40,12 +40,86 @@ impl CaptureMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WebcamCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl WebcamCorner {
+    pub const ALL: [WebcamCorner; 4] = [
+        WebcamCorner::TopLeft,
+        WebcamCorner::TopRight,
+        WebcamCorner::BottomLeft,
+        WebcamCorner::BottomRight,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WebcamCorner::TopLeft => "tl",
+            WebcamCorner::TopRight => "tr",
+            WebcamCorner::BottomLeft => "bl",
+            WebcamCorner::BottomRight => "br",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.key() == s.trim())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WebcamSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl WebcamSize {
+    pub const ALL: [WebcamSize; 3] = [WebcamSize::Small, WebcamSize::Medium, WebcamSize::Large];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WebcamSize::Small => "small",
+            WebcamSize::Medium => "medium",
+            WebcamSize::Large => "large",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|sz| sz.key() == s.trim())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WebcamSize::Small => "Small",
+            WebcamSize::Medium => "Medium",
+            WebcamSize::Large => "Large",
+        }
+    }
+
+    /// Width of the webcam bubble as a fraction of the recorded frame's
+    /// shorter side.
+    pub fn frame_fraction(self) -> f32 {
+        match self {
+            WebcamSize::Small => 0.25,
+            WebcamSize::Medium => 0.35,
+            WebcamSize::Large => 0.46,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub delay: u32,
     pub mic: bool,
     pub system_audio: bool,
     pub webcam: bool,
+    /// Corner of the recording where the webcam bubble is placed.
+    pub webcam_corner: WebcamCorner,
+    pub webcam_size: WebcamSize,
     pub open_editor: bool,
     pub copy_after: bool,
     pub save_after: bool,
@@ -60,6 +134,8 @@ impl Default for Settings {
             mic: true,
             system_audio: true,
             webcam: false,
+            webcam_corner: WebcamCorner::BottomLeft,
+            webcam_size: WebcamSize::Medium,
             open_editor: true,
             copy_after: true,
             save_after: false,
@@ -83,6 +159,16 @@ impl Settings {
                 "mic" => s.mic = b(v),
                 "system_audio" => s.system_audio = b(v),
                 "webcam" => s.webcam = b(v),
+                "webcam_pos" => {
+                    if let Some(c) = WebcamCorner::from_key(v) {
+                        s.webcam_corner = c;
+                    }
+                }
+                "webcam_size" => {
+                    if let Some(sz) = WebcamSize::from_key(v) {
+                        s.webcam_size = sz;
+                    }
+                }
                 "open_editor" => s.open_editor = b(v),
                 "copy_after" => s.copy_after = b(v),
                 "save_after" => s.save_after = b(v),
@@ -103,11 +189,13 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "delay={}\nmic={}\nsystem_audio={}\nwebcam={}\nopen_editor={}\ncopy_after={}\nsave_after={}\nlast_mode={}\nfps={}\n",
+            "delay={}\nmic={}\nsystem_audio={}\nwebcam={}\nwebcam_pos={}\nwebcam_size={}\nopen_editor={}\ncopy_after={}\nsave_after={}\nlast_mode={}\nfps={}\n",
             self.delay,
             self.mic as u8,
             self.system_audio as u8,
             self.webcam as u8,
+            self.webcam_corner.key(),
+            self.webcam_size.key(),
             self.open_editor as u8,
             self.copy_after as u8,
             self.save_after as u8,
@@ -205,5 +293,38 @@ pub fn human_size(bytes: u64) -> String {
         format!("{:.0} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_webcam_placement() {
+        let path = std::env::temp_dir().join(format!("sniprust-settings-test-{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = Settings::default();
+        assert!(!s.webcam);
+        assert_eq!(s.webcam_corner, WebcamCorner::BottomLeft);
+        assert_eq!(s.webcam_size, WebcamSize::Medium);
+        s.webcam = true;
+        s.webcam_corner = WebcamCorner::TopRight;
+        s.webcam_size = WebcamSize::Large;
+        s.save(&path);
+        let loaded = Settings::load(&path);
+        assert!(loaded.webcam);
+        assert_eq!(loaded.webcam_corner, WebcamCorner::TopRight);
+        assert_eq!(loaded.webcam_size, WebcamSize::Large);
+        let _ = std::fs::remove_file(&path);
+
+        // Unknown keys fall back to the default placement.
+        let bad = std::env::temp_dir().join(format!("sniprust-settings-bad-{}.ini", std::process::id()));
+        std::fs::write(&bad, "webcam=1\nwebcam_pos=middle\nwebcam_size=huge\n").unwrap();
+        let loaded = Settings::load(&bad);
+        assert!(loaded.webcam);
+        assert_eq!(loaded.webcam_corner, WebcamCorner::BottomLeft);
+        assert_eq!(loaded.webcam_size, WebcamSize::Medium);
+        let _ = std::fs::remove_file(&bad);
     }
 }

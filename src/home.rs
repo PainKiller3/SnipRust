@@ -1,7 +1,7 @@
 //! SnipRust home window: the "Capture" page with the five capture cards,
 //! delay / audio / webcam controls, tuning popover and the Recent snips gallery.
 
-use crate::config::{CaptureMode, Paths, Settings};
+use crate::config::{CaptureMode, Paths, Settings, WebcamCorner, WebcamSize};
 use crate::gallery::{self, Gallery, SnipKind};
 use crate::theme;
 use crate::widgets;
@@ -204,9 +204,53 @@ fn compute_layout(p: &Painter, screen: Rect, settings: &Settings) -> CtrlLayout 
 
     let delay_pop = Rect::from_min_size(pos2(delay.left(), controls_y + ctrl_h + 6.0), vec2(162.0, 138.0));
     let tune_w = 292.0;
-    let tune_pop = Rect::from_min_size(pos2((tune.right() - tune_w).max(left), controls_y + ctrl_h + 6.0), vec2(tune_w, 266.0));
+    let tune_pop = Rect::from_min_size(pos2((tune.right() - tune_w).max(left), controls_y + ctrl_h + 6.0), vec2(tune_w, 382.0));
     let _ = content_w;
     CtrlLayout { delay, mic, sys, webcam, tune, folder, delay_pop, tune_pop, delay_w, val_w, label_ws: [mic_w, sys_w, web_w] }
+}
+
+fn webcam_corner_buttons(pop: Rect) -> [(Rect, WebcamCorner); 4] {
+    let cols = [
+        [WebcamCorner::TopLeft, WebcamCorner::TopRight],
+        [WebcamCorner::BottomLeft, WebcamCorner::BottomRight],
+    ];
+    let mut out = [(Rect::NOTHING, WebcamCorner::TopLeft); 4];
+    let bw = 88.0;
+    let gap = 6.0;
+    let x0 = pop.right() - 14.0 - (bw * 2.0 + gap);
+    let y0 = pop.top() + 205.0;
+    let mut i = 0usize;
+    for (row, pair) in cols.iter().enumerate() {
+        for (col, corner) in pair.iter().enumerate() {
+            let x = x0 + col as f32 * (bw + gap);
+            let y = y0 + row as f32 * 25.0;
+            out[i] = (Rect::from_min_size(pos2(x, y), vec2(bw, 22.0)), *corner);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn webcam_size_buttons(pop: Rect) -> [(Rect, WebcamSize); 3] {
+    let bw = 60.0;
+    let gap = 5.0;
+    let x0 = pop.right() - 14.0 - (bw * 3.0 + gap * 2.0);
+    let y = pop.top() + 258.0;
+    let mut out = [(Rect::NOTHING, WebcamSize::Small); 3];
+    for (i, sz) in WebcamSize::ALL.iter().enumerate() {
+        let x = x0 + i as f32 * (bw + gap);
+        out[i] = (Rect::from_min_size(pos2(x, y), vec2(bw, 22.0)), *sz);
+    }
+    out
+}
+
+fn corner_label(c: WebcamCorner) -> &'static str {
+    match c {
+        WebcamCorner::TopLeft => "Top left",
+        WebcamCorner::TopRight => "Top right",
+        WebcamCorner::BottomLeft => "Bottom left",
+        WebcamCorner::BottomRight => "Bottom right",
+    }
 }
 
 fn draw_pill(p: &Painter, r: Rect, hovered: bool, open: bool) {
@@ -563,6 +607,18 @@ pub fn ui(
                         }
                     }
                 }
+                for (br, corner) in webcam_corner_buttons(tp) {
+                    if br.contains(c) && settings.webcam_corner != corner {
+                        settings.webcam_corner = corner;
+                        res.settings_changed = true;
+                    }
+                }
+                for (br, sz) in webcam_size_buttons(tp) {
+                    if br.contains(c) && settings.webcam_size != sz {
+                        settings.webcam_size = sz;
+                        res.settings_changed = true;
+                    }
+                }
                 click = None;
                 popup_clicked = true;
             }
@@ -593,10 +649,10 @@ pub fn ui(
                 st.tune_open = false;
                 click = None;
             } else if ctrl.webcam.contains(c) {
-                settings.webcam = false;
+                settings.webcam = !settings.webcam;
+                res.settings_changed = true;
                 st.delay_open = false;
                 st.tune_open = false;
-                res.actions.push(HomeAction::Notice("Webcam overlay is coming in a future update".into(), true));
                 click = None;
             } else if ctrl.tune.contains(c) {
                 st.tune_open = !st.tune_open;
@@ -644,7 +700,7 @@ pub fn ui(
             let items: [(Rect, &str, &str, bool); 3] = [
                 (ctrl.mic, "Microphone", "mic", settings.mic),
                 (ctrl.sys, "System audio", "speaker", settings.system_audio),
-                (ctrl.webcam, "Webcam", "video", false),
+                (ctrl.webcam, "Webcam", "video", settings.webcam),
             ];
             for (r, label, icon, on) in items {
                 let hov = pointer_in(r);
@@ -943,10 +999,54 @@ pub fn ui(
             }
             let d2 = pop.top() + 176.0;
             p.line_segment([pos2(pop.left() + 14.0, d2), pos2(pop.right() - 14.0, d2)], Stroke::new(1.0_f32, theme::white(0.08)));
-            let mut hy = pop.top() + 185.0;
-            for line in ["Win + Shift + S  —  Snip", "Ctrl + Alt + S  —  Snip", "Ctrl + Alt + R  —  Record"] {
+
+            // Webcam overlay: corner placement and bubble size.
+            p.text(pos2(pop.left() + 14.0, pop.top() + 189.0), Align2::LEFT_TOP, "Webcam bubble", theme::semi(12.0), theme::TEXT);
+            p.text(pos2(pop.left() + 14.0, pop.top() + 228.0), Align2::LEFT_CENTER, "Corner", theme::regular(12.0), theme::TEXT2);
+            for (br, corner) in webcam_corner_buttons(pop) {
+                let active = settings.webcam_corner == corner;
+                let hov = pointer_in(br);
+                if hov {
+                    want_pointer = true;
+                }
+                let (fill, border, col) = if active {
+                    (theme::accent_a(0.16), theme::accent_a(0.45), theme::ACCENT)
+                } else if hov {
+                    (theme::white(0.07), theme::white(0.16), theme::TEXT)
+                } else {
+                    (theme::white(0.04), theme::border(), theme::TEXT2)
+                };
+                p.rect(br, CornerRadius::same(7), fill, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                p.text(br.center() + vec2(0.0, -0.5), Align2::CENTER_CENTER, corner_label(corner), theme::semi(10.5), col);
+            }
+            p.text(pos2(pop.left() + 14.0, pop.top() + 269.0), Align2::LEFT_CENTER, "Size", theme::regular(12.0), theme::TEXT2);
+            for (br, size) in webcam_size_buttons(pop) {
+                let active = settings.webcam_size == size;
+                let hov = pointer_in(br);
+                if hov {
+                    want_pointer = true;
+                }
+                let (fill, border, col) = if active {
+                    (theme::accent_a(0.16), theme::accent_a(0.45), theme::ACCENT)
+                } else if hov {
+                    (theme::white(0.07), theme::white(0.16), theme::TEXT)
+                } else {
+                    (theme::white(0.04), theme::border(), theme::TEXT2)
+                };
+                p.rect(br, CornerRadius::same(7), fill, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                p.text(br.center() + vec2(0.0, -0.5), Align2::CENTER_CENTER, size.label(), theme::semi(10.5), col);
+            }
+            if !settings.webcam {
+                let hint = widgets::truncate(&p, "Turn on Webcam to use the overlay", theme::regular(10.5), pop.width() - 28.0);
+                p.text(pos2(pop.left() + 14.0, pop.top() + 286.0), Align2::LEFT_TOP, hint, theme::regular(10.5), theme::TEXT3);
+            }
+
+            let d3 = pop.top() + 301.0;
+            p.line_segment([pos2(pop.left() + 14.0, d3), pos2(pop.right() - 14.0, d3)], Stroke::new(1.0_f32, theme::white(0.08)));
+            let mut hy = d3 + 7.0;
+            for line in ["Win + Shift + S  -  Snip", "Ctrl + Alt + S  -  Snip", "Ctrl + Alt + R  -  Record"] {
                 p.text(pos2(pop.left() + 14.0, hy), Align2::LEFT_TOP, line, theme::regular(11.0), theme::TEXT3);
-                hy += 16.0;
+                hy += 15.0;
             }
             if let Some(note) = hotkey_note {
                 let t = widgets::truncate(&p, note, theme::regular(10.5), pop.width() - 28.0);

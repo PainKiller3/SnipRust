@@ -4,6 +4,8 @@
 //! The recorder runs on a background thread. The UI polls `RecorderShared`
 //! for elapsed time, audio levels and the final result.
 
+use crate::config::{WebcamCorner, WebcamSize};
+use crate::webcam::{WebcamCapture, WebcamOverlay};
 use image::{Rgba, RgbaImage};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -32,6 +34,12 @@ use windows::Win32::Media::MediaFoundation::{
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 
+#[derive(Clone, Copy, Debug)]
+pub struct WebcamSpec {
+    pub corner: WebcamCorner,
+    pub size: WebcamSize,
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordingSpec {
     /// Physical screen rectangle (virtual-screen coordinates).
@@ -43,6 +51,8 @@ pub struct RecordingSpec {
     pub fps: u32,
     pub mic: bool,
     pub system: bool,
+    /// Composite a webcam bubble into the recording when enabled.
+    pub webcam: Option<WebcamSpec>,
     pub out_path: PathBuf,
     pub poster_path: Option<PathBuf>,
 }
@@ -74,6 +84,10 @@ pub struct RecorderShared {
     pub sys_level: f32,
     pub done: Option<RecDone>,
     pub audio_note: String,
+    /// True while a webcam overlay is active for this recording.
+    pub webcam_on: bool,
+    /// Why the webcam overlay is unavailable, if it could not start.
+    pub webcam_note: String,
 }
 
 pub enum RecCmd {
@@ -98,6 +112,8 @@ impl RecorderHandle {
             sys_level: 0.0,
             done: None,
             audio_note: String::new(),
+            webcam_on: false,
+            webcam_note: String::new(),
         }));
         let (tx, rx) = channel::<RecCmd>();
         let sh = shared.clone();
@@ -213,6 +229,10 @@ impl GdiCapture {
 
     fn bgra(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.bits, self.stride * self.h as usize) }
+    }
+
+    fn bgra_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride * self.h as usize) }
     }
 }
 
@@ -493,6 +513,33 @@ fn get_cmd(rx: &Receiver<RecCmd>) -> Option<RecCmd> {
     rx.try_recv().ok()
 }
 
+/// Blend the newest webcam frame into a captured desktop frame, if available,
+/// and publish any fatal camera error so the HUD can explain the fallback.
+fn composite_webcam(
+    shared: &Arc<Mutex<RecorderShared>>,
+    webcam: &Option<WebcamCapture>,
+    overlay: &mut Option<WebcamOverlay>,
+    bgra: &mut [u8],
+    w: usize,
+    h: usize,
+) {
+    let (Some(cam), Some(ov)) = (webcam.as_ref(), overlay.as_mut()) else {
+        return;
+    };
+    if let Some(err) = cam.error() {
+        let mut s = lock_shared(shared);
+        if s.webcam_on || s.webcam_note != err {
+            s.webcam_note = err;
+            s.webcam_on = false;
+        }
+        // A disconnected camera must not leave a frozen bubble in the video.
+        return;
+    }
+    if let Some(frame) = cam.latest() {
+        ov.composite(&frame, bgra, w as u32, h as u32);
+    }
+}
+
 fn run_recorder(spec: &RecordingSpec, shared: &Arc<Mutex<RecorderShared>>, rx: &Receiver<RecCmd>) -> Result<(), String> {
     if spec.w < 16 || spec.h < 16 {
         return Err("Recording area is too small".into());
@@ -546,7 +593,29 @@ fn run_recorder(spec: &RecordingSpec, shared: &Arc<Mutex<RecorderShared>>, rx: &
     let _ = &mut mic;
     let _ = &mut sys;
 
-    let gdi = GdiCapture::new(w as i32, h as i32)?;
+    let mut gdi = GdiCapture::new(w as i32, h as i32)?;
+
+    // Optional webcam overlay. A missing/busy camera must never abort the
+    // recording: report it and keep capturing the screen.
+    let mut webcam: Option<WebcamCapture> = None;
+    let mut webcam_overlay: Option<WebcamOverlay> = None;
+    if let Some(ws) = spec.webcam {
+        match WebcamCapture::start() {
+            Ok(cam) => {
+                {
+                    let mut s = lock_shared(shared);
+                    s.webcam_on = true;
+                    s.webcam_note.clear();
+                }
+                webcam_overlay = Some(WebcamOverlay::new(w as u32, h as u32, ws.corner, ws.size));
+                webcam = Some(cam);
+            }
+            Err(e) => {
+                lock_shared(shared).webcam_note = e;
+            }
+        }
+    }
+
     let mut nv12 = vec![0u8; w * h * 3 / 2];
     let mut audio_written = false;
     let audio_frames = (SAMPLE_RATE as usize / fps as usize).max(1);
@@ -638,7 +707,8 @@ fn run_recorder(spec: &RecordingSpec, shared: &Arc<Mutex<RecorderShared>>, rx: &
         if en >= next_target {
             // Capture frame
             gdi.capture(spec.x, spec.y)?;
-            let bgra = gdi.bgra();
+            let bgra = gdi.bgra_mut();
+            composite_webcam(shared, &webcam, &mut webcam_overlay, bgra, w, h);
             bgra_to_nv12(bgra, w, h, &mut nv12);
             let pts = (frame_index as i64) * 1_000_000_000i64 / fps as i64;
             unsafe {
@@ -690,7 +760,8 @@ fn run_recorder(spec: &RecordingSpec, shared: &Arc<Mutex<RecorderShared>>, rx: &
     // Make sure even an instantly-stopped recording has one valid frame.
     if !first_frame_written {
         let _ = gdi.capture(spec.x, spec.y);
-        let bgra = gdi.bgra();
+        let bgra = gdi.bgra_mut();
+        composite_webcam(shared, &webcam, &mut webcam_overlay, bgra, w, h);
         bgra_to_nv12(bgra, w, h, &mut nv12);
         if !poster_saved {
             if let Some(pp) = &spec.poster_path {
@@ -708,6 +779,9 @@ fn run_recorder(spec: &RecordingSpec, shared: &Arc<Mutex<RecorderShared>>, rx: &
     }
     let _ = audio_written;
     let duration = frame_index as f64 / fps as f64;
+    // Release the camera before finalizing so the next recording can open it.
+    drop(webcam);
+    drop(webcam_overlay);
     drop(mic);
     drop(sys);
 

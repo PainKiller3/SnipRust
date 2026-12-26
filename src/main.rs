@@ -18,6 +18,7 @@ mod overlay;
 mod platform;
 mod recorder;
 mod theme;
+mod webcam;
 mod widgets;
 
 use crate::capture::MonitorInfo;
@@ -26,7 +27,7 @@ use crate::editor::EditorState;
 use crate::gallery::Gallery;
 use crate::hud::HudInfo;
 use crate::overlay::{OverlayKind, OverlayOutcome, OverlayState};
-use crate::recorder::{RecorderHandle, RecordingSpec};
+use crate::recorder::{RecorderHandle, RecordingSpec, WebcamSpec};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, ColorImage, CornerRadius, CursorIcon, LayerId, Order, Rect, Stroke, StrokeKind,
     TextureHandle, TextureOptions, ViewportBuilder, ViewportCommand, ViewportId,
@@ -710,6 +711,10 @@ impl SnipRustApp {
         let fps = self.settings.fps.clamp(10, 60);
         let mic = self.settings.mic;
         let sys = self.settings.system_audio;
+        let webcam = self.settings.webcam.then_some(WebcamSpec {
+            corner: self.settings.webcam_corner,
+            size: self.settings.webcam_size,
+        });
         let spec = RecordingSpec {
             x: region.0,
             y: region.1,
@@ -718,6 +723,7 @@ impl SnipRustApp {
             fps,
             mic,
             system: sys,
+            webcam,
             out_path,
             poster_path: Some(poster.clone()),
         };
@@ -760,6 +766,8 @@ impl SnipRustApp {
                 mic_on: rec.mic_on,
                 sys_on: rec.sys_on,
                 audio_note: guard.audio_note.clone(),
+                webcam_on: guard.webcam_on,
+                webcam_note: guard.webcam_note.clone(),
                 w: rec.region.2,
                 h: rec.region.3,
                 fps: rec.fps,
@@ -771,11 +779,13 @@ impl SnipRustApp {
             rec.handle.join();
             self.close_hud_viewports(ctx, rec.toast_shown);
             self.phase = Phase::Idle;
-            let note = if info.audio_note.is_empty() {
-                String::new()
-            } else {
-                " · audio unavailable".to_string()
-            };
+            let mut note = String::new();
+            if !info.audio_note.is_empty() {
+                note.push_str(" · audio unavailable");
+            }
+            if !info.webcam_note.is_empty() {
+                note.push_str(" · webcam overlay unavailable");
+            }
             if done.cancelled {
                 self.refresh_gallery(ctx);
                 self.reveal_root(ctx);

@@ -17,6 +17,7 @@ SnipRust captures screenshots and video directly from your desktop with no brows
 ### Region video recording
 - Record any screen region to **MP4 (H.264 + AAC)**.
 - Mixes **microphone** and **system audio** (WASAPI loopback) into a single track.
+- **Webcam overlay** - composite your webcam into the recording as a rounded, bordered picture-in-picture bubble. Choose any of the four corners and Small, Medium, or Large size in the **Capture options** popover on the home screen; if no camera is available or it is in use, the recording continues without the bubble and the HUD says why.
 - Selectable frame rate: 24, 30, or 60 fps.
 - Transparent recording HUD: dimmed area outside the region, red frame with corner brackets, live timer, microphone/speaker level indicators.
 - Controls: **Pause / Resume**, **Stop** (saves the video), and **Cancel** (discards and deletes the partial file).
@@ -42,6 +43,7 @@ SnipRust captures screenshots and video directly from your desktop with no brows
 - Windows 10 or Windows 11 (x64).
 - A stable Rust toolchain (built and tested with Rust 1.100).
 - Windows Media Foundation H.264/AAC encoders (included with Windows) for video recording.
+- For the webcam overlay: a webcam that delivers video through Media Foundation (any built-in or USB UVC webcam). The overlay is optional; recording still works without a camera.
 - OCR uses Windows' built-in OCR engine, so it relies on the OCR language packs installed in Windows (normally present for your display language).
 
 ## Build
@@ -127,7 +129,9 @@ While the **Extracted text** OCR panel is open: click the text to select/edit it
 | `delay` | 0, 3, 5, 10 | 3 | Capture countdown in seconds |
 | `mic` | 0, 1 | 1 | Record microphone audio |
 | `system_audio` | 0, 1 | 1 | Record system audio (loopback) |
-| `webcam` | 0, 1 | 0 | Reserved — webcam overlay is not implemented yet |
+| `webcam` | 0, 1 | 0 | Composite the webcam overlay into video recordings |
+| `webcam_pos` | tl, tr, bl, br | bl | Corner of the recording for the webcam bubble |
+| `webcam_size` | small, medium, large | medium | Webcam bubble size |
 | `open_editor` | 0, 1 | 1 | Open captures in the annotation editor |
 | `copy_after` | 0, 1 | 1 | Copy captures to the clipboard |
 | `save_after` | 0, 1 | 0 | Save captures automatically |
@@ -140,7 +144,7 @@ While the **Extracted text** OCR panel is open: click the text to select/edit it
 | --- | --- |
 | Windowing & immediate-mode UI | `eframe` / `egui` 0.31 (glow OpenGL backend, multi-viewport) |
 | Screen capture | `xcap` 0.11 |
-| Recording | GDI frame grab → NV12 → Media Foundation Sink Writer (H.264/AAC MP4); WASAPI loopback + microphone via `wasapi` |
+| Recording | GDI frame grab → NV12 → Media Foundation Sink Writer (H.264/AAC MP4); webcam via Media Foundation Source Reader composited before encoding; WASAPI loopback + microphone via `wasapi` |
 | Annotation rendering & export | `tiny-skia`, `ab_glyph`, `image` |
 | Clipboard | `arboard` |
 | OCR | Offline Windows OCR (`Windows.Media.Ocr` via the `windows` crate) |
@@ -164,6 +168,7 @@ src/
   ocr.rs       Offline OCR via Windows.Media.Ocr (image prep, recognition, text copy)
   export.rs    Annotation model and tiny-skia renderer (preview, clipboard, PNG)
   recorder.rs  Recording pipeline: GDI capture, WASAPI audio mixing, Media Foundation MP4 writer
+  webcam.rs    Webcam capture via Media Foundation and rounded overlay compositor
   hud.rs       Recording HUD: region frame, control bar, toast
   capture.rs   Monitor discovery, cropping, freeform masking, clipboard, full-screen capture
   gallery.rs   Snip/recording scanning, thumbnails, metadata, recordings index
@@ -176,7 +181,7 @@ src/
 
 ## Known limitations
 
-- Webcam overlay is a placeholder toggle; it shows a notice and stays off.
+- The webcam overlay applies to video recordings, not screenshots, and uses the first webcam that opens. Recordings keep running (without the bubble) if the camera is missing, busy, or disconnects mid-recording.
 - Video recording captures the monitor under the pointer at the moment recording starts.
 - OCR relies on the Windows OCR language packs; if none are installed the OCR panel shows a message instead of text.
 - Global hotkeys that are already claimed by another application are reported in the shortcut tooltip on the home screen.

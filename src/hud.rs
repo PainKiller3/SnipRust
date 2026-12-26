@@ -61,6 +61,8 @@ pub struct HudInfo {
     pub mic_on: bool,
     pub sys_on: bool,
     pub audio_note: String,
+    pub webcam_on: bool,
+    pub webcam_note: String,
     pub w: u32,
     pub h: u32,
     pub fps: u32,
@@ -436,13 +438,23 @@ pub fn bar_ui(ctx: &egui::Context, info: &HudInfo) -> Option<HudAction> {
     let ghost_col = if ghost_h && !closing { Color32::WHITE } else { theme::TEXT2 };
     icons::draw_centered(&p, "x", ghost_c, 16.0, if closing { theme::fade(ghost_col, 0.45) } else { ghost_col }, None);
 
-    // Audio fallback note, if the recorder could not open an audio device.
-    if !info.audio_note.is_empty() && !closing {
-        let note = widgets::truncate(&p, &format!("Audio unavailable  ·  {}", info.audio_note), theme::regular(10.5), BAR_W - 24.0);
-        let tw = p.layout_no_wrap(note.clone(), theme::regular(10.5), theme::white(1.0)).size().x;
-        let r = Rect::from_center_size(pos2(bar.center().x, bar.bottom() + 17.0), vec2(tw + 20.0, 22.0));
-        p.rect(r, CornerRadius::same(11), Color32::from_rgba_unmultiplied(17, 18, 24, 224), Stroke::new(1.0_f32, theme::white(0.10)), StrokeKind::Inside);
-        p.text(r.center() + vec2(0.0, -0.5), Align2::CENTER_CENTER, note, theme::regular(10.5), Color32::from_rgb(0xff, 0xb3, 0x6b));
+    // Fallback notes if the recorder could not open an audio device or webcam.
+    let mut notes: Vec<String> = Vec::new();
+    if !info.audio_note.is_empty() {
+        notes.push(format!("Audio unavailable  ·  {}", info.audio_note));
+    }
+    if !info.webcam_note.is_empty() {
+        notes.push(format!("Webcam overlay unavailable  ·  {}", info.webcam_note));
+    }
+    if !closing {
+        for (i, raw) in notes.iter().enumerate() {
+            let note = widgets::truncate(&p, raw, theme::regular(10.5), BAR_W - 24.0);
+            let tw = p.layout_no_wrap(note.clone(), theme::regular(10.5), theme::white(1.0)).size().x;
+            let y = bar.bottom() + 11.5 + i as f32 * 20.0;
+            let r = Rect::from_center_size(pos2(bar.center().x, y), vec2(tw + 16.0, 19.0));
+            p.rect(r, CornerRadius::same(11), Color32::from_rgba_unmultiplied(17, 18, 24, 224), Stroke::new(1.0_f32, theme::white(0.10)), StrokeKind::Inside);
+            p.text(r.center() + vec2(0.0, -0.5), Align2::CENTER_CENTER, note, theme::regular(10.5), Color32::from_rgb(0xff, 0xb3, 0x6b));
+        }
     }
 
     // Cursor feedback.
