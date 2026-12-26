@@ -185,3 +185,33 @@ src/
 - Video recording captures the monitor under the pointer at the moment recording starts.
 - OCR relies on the Windows OCR language packs; if none are installed the OCR panel shows a message instead of text.
 - Global hotkeys that are already claimed by another application are reported in the shortcut tooltip on the home screen.
+- Release binaries are currently unsigned, so Windows SmartScreen may show a warning.
+
+## Roadmap
+
+Planned improvements for upcoming releases:
+
+### Capture flow and Home UI
+
+- [ ] **Card selection + New snip** - clicking a capture card selects the mode (saved as `last_mode`) instead of starting immediately. Add a primary **New snip** button, `Enter`/`Space` on Home, double-click or number keys (`1`-`4`) to start immediately, and keep global hotkeys instant using the selected mode.
+- [ ] **Capture options and Save As** - group `open_editor`, `copy_after`, and `save_after` under a clearer "After capture" label, add a **Save As...** path in the editor, and decide whether to add an explicit "Always save to Pictures\SnipRust" toggle alongside the current copy-first default.
+- [ ] **Button and hit-area polish** - make the `1`-`4` card badges interactive, unify hand-computed hit rectangles with the painted controls so hover/press states stay aligned, and consider custom titlebar snap-layout hints.
+
+### Themes
+
+- [ ] **Dark / Light / System themes** - replace compile-time theme constants with runtime palettes, add a light background texture, verify contrast across Home/Editor (cards, gallery, toolbar, toggles, toasts), read `AppsUseLightTheme` for System, and keep overlays and the recording HUD dark/neutral.
+
+### Default screenshot tool
+
+- [ ] **Opt-in Print Screen and screen-snip handler** - add an explicit Settings toggle with clear consent and a one-click **Restore Snipping Tool** action. Register SnipRust for Print Screen via a low-level keyboard hook when Windows leaves the key free, and register `ms-screenclip:` / `ms-screencast:` handlers under `HKCU\Software\Classes`. Write only HKCU, never enable silently, and document that Windows feature updates may reset the setting.
+
+### Capture reliability and webcam
+
+- [ ] **Webcam recording validation** - verify the overlay end-to-end in recorded MP4 files and posters.
+- [ ] **Webcam device picker and mirroring** - currently uses the first available camera without mirroring; add device selection and a mirror option.
+- [ ] **Capture compatibility** - detect protected/black captures and report them clearly; evaluate a Windows Graphics Capture (WGC) backend without bypassing DRM.
+
+### Release and trust
+
+- [ ] **Code signing** - choose a signing provider and sign release binaries to remove SmartScreen warnings.
+- [ ] **Project license** - add a `LICENSE` file.
